@@ -10,6 +10,9 @@ limits apply, and what a failure turns into. That is why a simple stand-in repla
 the delivered module in these tests: no network, no quotes, just the path.
 """
 
+import os
+import sys
+import types
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -430,3 +433,58 @@ class ButtonTest(unittest.TestCase):
         english = self.client.get("/?lang=en").get_data(as_text=True)
         self.assertIn("Stock quality", english)
         self.assertNotIn("Aktien-Qualität", english)
+
+
+class NasRetryTest(unittest.TestCase):
+    """A scanner that was away at start-up must not stay away for the life of the process.
+
+    The analysis used to try the sign-in exactly once and keep the failure forever; the only
+    way back was a container restart. One cooldown later the next request tries again.
+    """
+
+    ADDRESS = "http://nas.example:8089"
+
+    def setUp(self):
+        outer = self
+        self.attempts = 0
+
+        class Refusing:
+            def __init__(self, address):
+                outer.attempts += 1
+
+            def connect(self):
+                raise ValueError("noch nicht bereit")
+
+        module = types.ModuleType("nas_scanner")
+        module.NasScanner = Refusing
+        self.patches = [
+            mock.patch.dict(os.environ, {quality.NAS_URL_ENV: self.ADDRESS}),
+            mock.patch.dict(sys.modules, {"nas_scanner": module}),
+            mock.patch.object(quality, "_nas", None),
+            mock.patch.object(quality, "_nas_tried", 0.0),
+        ]
+        for entry in self.patches:
+            entry.start()
+            self.addCleanup(entry.stop)
+
+    def test_a_failed_sign_in_is_retried_after_the_cooldown(self):
+        with mock.patch.object(quality.time, "monotonic", return_value=1000.0):
+            self.assertIsNone(quality.nas())
+        self.assertEqual(self.attempts, 1)
+
+        with mock.patch.object(quality.time, "monotonic",
+                               return_value=1000.0 + quality.NAS_RETRY_SECONDS - 1):
+            self.assertIsNone(quality.nas())
+        self.assertEqual(self.attempts, 1, "inside the cooldown there is no second attempt")
+
+        with mock.patch.object(quality.time, "monotonic",
+                               return_value=1000.0 + quality.NAS_RETRY_SECONDS):
+            self.assertIsNone(quality.nas())
+        self.assertEqual(self.attempts, 2)
+
+    def test_a_connected_scanner_is_never_signed_in_twice(self):
+        scanner = object()
+        with mock.patch.object(quality, "_nas", scanner):
+            with mock.patch.object(quality.time, "monotonic", return_value=10 ** 9):
+                self.assertIs(quality.nas(), scanner)
+        self.assertEqual(self.attempts, 0)

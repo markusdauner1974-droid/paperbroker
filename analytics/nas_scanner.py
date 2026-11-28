@@ -5,7 +5,7 @@ import os
 import sys
 from getpass import getpass
 from http.cookiejar import CookieJar
-from threading import Lock
+from threading import RLock
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import (
@@ -63,17 +63,26 @@ class NasScanner:
             raise ValueError("Die NAS-Adresse muss aus Protokoll, Host und optionalem Port bestehen.")
         self.origin = origin.rstrip("/")
         self.opener = build_opener(ProxyHandler({}), NoRedirect(), HTTPCookieProcessor(CookieJar()))
-        self.lock = Lock()
+        # Reentrant: a sign-in runs while the caller already holds the lock.
+        self.lock = RLock()
+        # Number of completed sign-ins. A request that fails with 401 carries the number it was
+        # sent with, so a burst of requests on an expired session signs in once, not once each.
+        self.sessions = 0
 
-    def request_json(self, path, body=None, *, expected=dict):
+    def _open(self, path, body):
+        """Hand one request to the scanner and return the session count plus the response.
+
+        The lock guards the opener and its cookie jar, not the body: holding it
+        across the read would queue every scanner request behind the slowest
+        response in flight.
+        """
         data = json.dumps(body).encode() if body is not None else None
         req = Request(self.origin + "/api/v1/" + path, data=data,
                       headers={"Content-Type": "application/json"} if data else {})
-        # The lock guards the opener and its cookie jar, not the body: holding it
-        # across the read would queue every scanner request behind the slowest
-        # response in flight.
         with self.lock:
-            opened = self.opener.open(req, timeout=8)
+            return self.sessions, self.opener.open(req, timeout=8)
+
+    def _read(self, opened, expected):
         with opened as response:
             raw = response.read(3_000_001)
         if len(raw) > 3_000_000:
@@ -82,6 +91,33 @@ class NasScanner:
         if not isinstance(result, expected):
             raise ValueError("Unerwartetes Antwortformat vom NAS.")
         return result
+
+    def request_json(self, path, body=None, *, expected=dict):
+        """One call against the scanner, with a single sign-in when the session has expired.
+
+        The scanner's session is a signed cookie that expires after 24 h by default, and a
+        restart of the scanner changes the secret it was signed with. Without a second sign-in
+        every later request stays at 401 and the page can only report a dead session - so the
+        expiry is repaired here, and the request is repeated exactly once. A refused password
+        therefore cannot become a loop: the second 401 is handed to the caller.
+        """
+        sessions = self.sessions
+        try:
+            sessions, opened = self._open(path, body)
+            return self._read(opened, expected)
+        except HTTPError as error:
+            if error.code not in (401, 403) or path.startswith("auth/"):
+                raise
+            error.close()
+            try:
+                self.sign_in(seen=sessions)
+            except ValueError as refusal:
+                # No password source, or the scanner refused it: the honest reason goes to the
+                # log, the caller's answer stays the 401 it already was.
+                print(f"NAS sign-in failed ({refusal}).", flush=True)
+                raise error from None
+            _, opened = self._open(path, body)
+            return self._read(opened, expected)
 
     def search(self, query):
         return self.request_json("stocks/search?" + urlencode({"q": query, "limit": 20}), expected=list)
@@ -138,19 +174,33 @@ class NasScanner:
             return
         if not status.get("configured"):
             raise ValueError("Die NAS-Anmeldung ist noch nicht eingerichtet.")
-        # The mounted file first, then the environment variable, the keyboard last: in a
-        # container there is nobody who could type.
-        password = configured_password()
-        if password is None:
-            if not sys.stdin or not sys.stdin.isatty():
-                raise ValueError("NAS-Anmeldung ohne Passwort-Quelle: weder "
-                                 + SECRET_FILE + " noch " + PASSWORD_ENV + " gesetzt.")
-            password = getpass("Stock-Scanner-Passwort für " + self.origin + " (Eingabe verborgen): ")
-        if not password:
-            raise ValueError("NAS-Anmeldung übersprungen.")
-        result = self.request_json("auth/login", {"password": password})
-        if not result.get("authenticated"):
-            raise ValueError("NAS-Anmeldung fehlgeschlagen.")
+        self.sign_in()
+
+    def sign_in(self, seen=None):
+        """Sign in with the configured password - one sign-in at a time.
+
+        ``seen`` is the session count the failed request carried: if another request has
+        signed in since, this call has nothing left to do, and the caller repeats its request
+        with the cookie that is now fresh.
+        """
+        with self.lock:
+            if seen is not None and self.sessions != seen:
+                return
+            # The mounted file first, then the environment variable, the keyboard last: in a
+            # container there is nobody who could type.
+            password = configured_password()
+            if password is None:
+                if not sys.stdin or not sys.stdin.isatty():
+                    raise ValueError("NAS-Anmeldung ohne Passwort-Quelle: weder "
+                                     + SECRET_FILE + " noch " + PASSWORD_ENV + " gesetzt.")
+                password = getpass("Stock-Scanner-Passwort für " + self.origin
+                                   + " (Eingabe verborgen): ")
+            if not password:
+                raise ValueError("NAS-Anmeldung übersprungen.")
+            result = self.request_json("auth/login", {"password": password})
+            if not result.get("authenticated"):
+                raise ValueError("NAS-Anmeldung fehlgeschlagen.")
+            self.sessions += 1
 
     def industry_group(self, chart):
         name = chart.get("ibd_industry_group")
@@ -178,7 +228,8 @@ class NasScanner:
             payload = self.request_json("stocks/" + quote(symbol, safe="") + "/decision-dashboard")
         except HTTPError as error:
             if error.code in (401, 403):
-                return {"status": "signed_out", "message": "NAS-Sitzung abgelaufen. Aktienanalyse neu starten und erneut anmelden."}
+                return {"status": "signed_out", "message": "Die Anmeldung am NAS-Scanner wird abgelehnt. "
+                                                            "Bitte das NAS-Passwort der Aktienanalyse prüfen."}
             if error.code == 404:
                 return {"status": "missing",
                         "message": "Für diesen Ticker fehlt ein NAS-Snapshot oder die NAS-Version "

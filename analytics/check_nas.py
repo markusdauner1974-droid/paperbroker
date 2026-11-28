@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 import app
 import filing_statements
+import nas_scanner
 import sec_statements
 from nas_scanner import NasScanner
 from sec_statements import parse_statements
@@ -26,7 +27,16 @@ class NasResponse:
         body = json.loads(request.data) if request.data else None
         self.requests.append((route, body))
         if route == "auth/status":
-            payload = {"required": True, "authenticated": True}
+            payload = {"required": True, "configured": True, "authenticated": self.session_valid}
+        elif route == "auth/login":
+            if not self.accept_password:
+                raise HTTPError(request.full_url, 401, "Authentication required", {}, None)
+            self.logins += 1
+            self.session_valid = True
+            payload = {"authenticated": True}
+        elif not self.session_valid:
+            # The scanner's session token expires; every protected call answers 401 then.
+            raise HTTPError(request.full_url, 401, "Authentication required", {}, None)
         elif route == "stocks/search":
             payload = [
                 {"symbol": "AAPL", "name": "Apple Inc", "sector": "Technology", "industry": "Consumer Electronics"},
@@ -51,6 +61,10 @@ class NasResponse:
     def __init__(self):
         self.requests = []
         self.old = False
+        # The session the scanner would hand out at sign-in: valid until it expires.
+        self.session_valid = False
+        self.accept_password = True
+        self.logins = 0
         self.history = [{"date": "2026-11-18", "close": 280},
                         {"date": "2026-11-17", "close": 270},
                         {"date": "2026-11-19", "close": None}]
@@ -65,6 +79,11 @@ class NasTests(unittest.TestCase):
     def setUp(self):
         self.nas = NasScanner("http://nas.example:8089")
         self.nas.opener = NasResponse()
+        # The password source is a mounted file or an environment variable in production; a test
+        # run has neither, so it is supplied here.
+        self.secret = patch.object(nas_scanner, "configured_password", return_value="geheim")
+        self.secret.start()
+        self.addCleanup(self.secret.stop)
         self.nas.connect()
         self.external = patch.object(app.yf, "Ticker", side_effect=AssertionError("Unexpected Yahoo fetch"))
         self.yahoo_ticker = self.external.start()
@@ -141,8 +160,42 @@ class NasTests(unittest.TestCase):
             with patch.object(self.nas, "histories", side_effect=HTTPError("", 401, "", {}, None)):
                 status, result = self.call("/api/stock?q=AAPL")
             self.assertEqual(status, 502)
-            self.assertIn("NAS-Sitzung", result["error"])
+            self.assertIn("Anmeldung", result["error"])
             fallback.assert_not_called()
+
+    def test_an_expired_session_signs_in_again_and_repeats_the_request_once(self):
+        """Measured on the real scanner: the session cookie lives 24 h, then every call is 401.
+
+        Before this rule the client kept its dead cookie for the life of the process, and the
+        page could only offer "Die NAS-Sitzung ist abgelaufen" together with a restart that did
+        not help, because the session lives inside the process, not in the page.
+        """
+        self.assertEqual(self.nas.opener.logins, 1)
+        self.nas.opener.session_valid = False
+        rows = self.nas.search("Apple")
+        self.assertEqual([row["symbol"] for row in rows], ["AAPL", "AAPB"])
+        self.assertEqual(self.nas.opener.logins, 2)
+        self.assertEqual(self.nas.opener.requests[-2:],
+                         [("auth/login", {"password": "geheim"}), ("stocks/search", None)])
+
+    def test_a_refused_sign_in_answers_with_the_401_and_tries_no_further(self):
+        self.nas.opener.session_valid = False
+        self.nas.opener.accept_password = False
+        before = len(self.nas.opener.requests)
+        with self.assertRaises(HTTPError) as caught:
+            self.nas.search("Apple")
+        self.assertEqual(caught.exception.code, 401)
+        # The call and exactly one sign-in - no loop, whatever the scanner answers.
+        self.assertEqual(len(self.nas.opener.requests) - before, 2)
+        self.assertEqual(self.nas.opener.logins, 1)
+
+    def test_a_burst_of_expired_requests_signs_in_only_once(self):
+        self.nas.opener.session_valid = False
+        seen = self.nas.sessions
+        self.nas.sign_in(seen=seen)
+        self.nas.sign_in(seen=seen)
+        self.assertEqual(self.nas.opener.logins, 2)
+        self.assertEqual(self.nas.sessions, seen + 1)
 
     def test_missing_price_keeps_cached_fundamentals(self):
         series = [["2026-11-18", 280, 279, 0]]

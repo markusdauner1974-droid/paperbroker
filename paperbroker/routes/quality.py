@@ -38,6 +38,9 @@ from flask import Response, jsonify, request
 AKT_DIR = Path(__file__).resolve().parents[2] / "analytics"
 NAS_URL_ENV = "AKTIENANALYSE_NAS_URL"
 PAGE_PATH = "/qualitaet"
+#: How long a failed sign-in keeps the analysis on Yahoo Finance before it tries again. A
+#: scanner that was still starting when the container came up must not cost the whole run.
+NAS_RETRY_SECONDS = 60
 
 # The page wears the same type as the funnel: Oswald for headings, Instrument Sans for text,
 # Martian Mono for labels and numbers. The files already ship for the funnel, so they are served
@@ -54,7 +57,8 @@ SYMBOL = re.compile(r"[A-Z0-9.^=\-]{1,24}")
 _lock = threading.Lock()
 _module = None
 _nas = None
-_nas_tried = False
+#: Monotonic time of the last sign-in attempt; 0.0 means "never tried".
+_nas_tried = 0.0
 
 
 def _akt():
@@ -81,10 +85,14 @@ def _akt():
 
 
 def nas():
-    """The NAS scanner, if an address is configured — connected once.
+    """The NAS scanner, if an address is configured — connected once per attempt.
 
     A failed sign-in stops nothing here: the analysis then answers from Yahoo
-    Finance, and the source line on the page says so.
+    Finance, and the source line on the page says so. It is not the end either: after
+    ``NAS_RETRY_SECONDS`` the next request tries again, because a scanner that was
+    still starting when this process came up would otherwise be lost for the whole
+    lifetime of the container. A scanner that is connected keeps its session inside
+    ``NasScanner``, which signs in again on its own when the cookie expires.
 
     The address is claimed under the lock and the connection is made outside it:
     a network round trip behind a process-wide mutex would queue every request of
@@ -94,9 +102,12 @@ def nas():
     """
     global _nas, _nas_tried
     with _lock:
-        if _nas_tried:
+        if _nas is not None:
             return _nas
-        _nas_tried = True
+        now = time.monotonic()
+        if now - _nas_tried < NAS_RETRY_SECONDS:
+            return None
+        _nas_tried = now
     address = (os.environ.get(NAS_URL_ENV) or "").strip()
     if not address:
         return None
@@ -377,8 +388,8 @@ def api(name: str):
     except ValueError as error:
         return _error(str(error))
     except HTTPError as error:
-        message = ("Die NAS-Sitzung ist abgelaufen. Bitte die Aktienanalyse neu starten "
-                   "und erneut anmelden." if error.code in (401, 403)
+        message = ("Die Anmeldung am NAS-Scanner wird abgelehnt. Bitte das NAS-Passwort "
+                   "der Aktienanalyse prüfen." if error.code in (401, 403)
                    else "Der NAS-Scanner konnte die Anfrage nicht beantworten.")
         error.close()
         return _error(message, 502)
