@@ -461,7 +461,7 @@ class NasRetryTest(unittest.TestCase):
             mock.patch.dict(os.environ, {quality.NAS_URL_ENV: self.ADDRESS}),
             mock.patch.dict(sys.modules, {"nas_scanner": module}),
             mock.patch.object(quality, "_nas", None),
-            mock.patch.object(quality, "_nas_tried", 0.0),
+            mock.patch.object(quality, "_nas_tried", -quality.NAS_RETRY_SECONDS),
         ]
         for entry in self.patches:
             entry.start()
@@ -481,6 +481,15 @@ class NasRetryTest(unittest.TestCase):
                                return_value=1000.0 + quality.NAS_RETRY_SECONDS):
             self.assertIsNone(quality.nas())
         self.assertEqual(self.attempts, 2)
+
+    def test_a_fresh_host_still_tries_the_scanner(self):
+        """``time.monotonic`` counts seconds since boot, so a zero sentinel would look like an
+        attempt that just happened on any host younger than one cooldown - and the first
+        request would skip the scanner without trying it."""
+        with mock.patch.object(quality, "_nas_tried", -quality.NAS_RETRY_SECONDS):
+            with mock.patch.object(quality.time, "monotonic", return_value=5.0):
+                self.assertIsNone(quality.nas())
+        self.assertEqual(self.attempts, 1)
 
     def test_a_connected_scanner_is_never_signed_in_twice(self):
         scanner = object()

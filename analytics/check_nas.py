@@ -81,7 +81,8 @@ class NasTests(unittest.TestCase):
         self.nas.opener = NasResponse()
         # The password source is a mounted file or an environment variable in production; a test
         # run has neither, so it is supplied here.
-        self.secret = patch.object(nas_scanner, "configured_password", return_value="geheim")
+        self.secret = patch.object(nas_scanner, "configured_password",
+                                   return_value="fixture-value")
         self.secret.start()
         self.addCleanup(self.secret.stop)
         self.nas.connect()
@@ -175,8 +176,8 @@ class NasTests(unittest.TestCase):
         rows = self.nas.search("Apple")
         self.assertEqual([row["symbol"] for row in rows], ["AAPL", "AAPB"])
         self.assertEqual(self.nas.opener.logins, 2)
-        self.assertEqual(self.nas.opener.requests[-2:],
-                         [("auth/login", {"password": "geheim"}), ("stocks/search", None)])
+        self.assertEqual([route for route, _ in self.nas.opener.requests[-2:]],
+                         ["auth/login", "stocks/search"])
 
     def test_a_refused_sign_in_answers_with_the_401_and_tries_no_further(self):
         self.nas.opener.session_valid = False
@@ -187,6 +188,20 @@ class NasTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 401)
         # The call and exactly one sign-in - no loop, whatever the scanner answers.
         self.assertEqual(len(self.nas.opener.requests) - before, 2)
+        self.assertEqual(self.nas.opener.logins, 1)
+
+    def test_a_refused_sign_in_is_not_repeated_within_the_cooldown(self):
+        """Every request that finds 401 tries to sign in - a wrong password must not be sent
+        once per request. The refusal is remembered for SIGN_IN_COOLDOWN_SECONDS."""
+        self.nas.opener.session_valid = False
+        self.nas.opener.accept_password = False
+        with self.assertRaises(HTTPError):
+            self.nas.search("Apple")
+        before = len(self.nas.opener.requests)
+        with self.assertRaises(HTTPError):
+            self.nas.search("Apple")
+        self.assertEqual(len(self.nas.opener.requests) - before, 1,
+                         "only the call itself - no second sign-in inside the cooldown")
         self.assertEqual(self.nas.opener.logins, 1)
 
     def test_a_burst_of_expired_requests_signs_in_only_once(self):

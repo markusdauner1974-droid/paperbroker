@@ -57,8 +57,10 @@ SYMBOL = re.compile(r"[A-Z0-9.^=\-]{1,24}")
 _lock = threading.Lock()
 _module = None
 _nas = None
-#: Monotonic time of the last sign-in attempt; 0.0 means "never tried".
-_nas_tried = 0.0
+#: Monotonic time of the last sign-in attempt. Negative means "never tried": ``0.0`` would
+#: look like a real timestamp on a host that booted less than one cooldown ago, and the very
+#: first request would then skip the scanner.
+_nas_tried = -NAS_RETRY_SECONDS
 
 
 def _akt():

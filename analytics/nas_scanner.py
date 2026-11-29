@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import time
 from getpass import getpass
 from http.cookiejar import CookieJar
 from threading import RLock
@@ -21,6 +22,10 @@ PASSWORD_ENV = "AKTIENANALYSE_NAS_PASSWORD"
 # The scanner's address: in manual operation the known one in the home network, in production
 # through AKTIENANALYSE_NAS_URL. Both are the same string, kept in one place.
 DEFAULT_ORIGIN = "http://192.168.178.10:8089"
+# How long a refused sign-in is remembered. Without it a wrong password would be sent once per
+# request - every request that finds 401 tries to sign in, and a page with twenty calls would
+# hammer the scanner twenty times.
+SIGN_IN_COOLDOWN_SECONDS = 60
 
 
 def configured_password():
@@ -65,9 +70,12 @@ class NasScanner:
         self.opener = build_opener(ProxyHandler({}), NoRedirect(), HTTPCookieProcessor(CookieJar()))
         # Reentrant: a sign-in runs while the caller already holds the lock.
         self.lock = RLock()
-        # Number of completed sign-ins. A request that fails with 401 carries the number it was
-        # sent with, so a burst of requests on an expired session signs in once, not once each.
+        # Number of sign-in attempts, refused ones included. A request that fails with 401
+        # carries the number it was sent with, so a burst of requests on an expired session
+        # signs in once, not once each - and a wrong password is not sent once per request.
         self.sessions = 0
+        #: Monotonic time of the last refusal, or ``None`` while the password works.
+        self.refused_at = None
 
     def _open(self, path, body):
         """Hand one request to the scanner and return the session count plus the response.
@@ -107,15 +115,21 @@ class NasScanner:
             return self._read(opened, expected)
         except HTTPError as error:
             if error.code not in (401, 403) or path.startswith("auth/"):
+                error.close()
                 raise
-            error.close()
             try:
                 self.sign_in(seen=sessions)
-            except ValueError as refusal:
+            except (ValueError, HTTPError) as refusal:
                 # No password source, or the scanner refused it: the honest reason goes to the
-                # log, the caller's answer stays the 401 it already was.
+                # log, the caller's answer stays the 401 it already was. A refusal carries an
+                # HTTPError of its own when the sign-in endpoint answered - it is closed here
+                # and never handed on, so callers keep branching on the original code.
+                if isinstance(refusal, HTTPError) and refusal is not error:
+                    refusal.close()
                 print(f"NAS sign-in failed ({refusal}).", flush=True)
+                error.close()
                 raise error from None
+            error.close()
             _, opened = self._open(path, body)
             return self._read(opened, expected)
 
@@ -177,30 +191,41 @@ class NasScanner:
         self.sign_in()
 
     def sign_in(self, seen=None):
-        """Sign in with the configured password - one sign-in at a time.
+        """Sign in with the configured password - one attempt at a time.
 
-        ``seen`` is the session count the failed request carried: if another request has
-        signed in since, this call has nothing left to do, and the caller repeats its request
-        with the cookie that is now fresh.
+        ``seen`` is the attempt count the failed request carried: if another request has
+        started a sign-in since, this call has nothing left to do, and the caller repeats its
+        request with the cookie that is now fresh. Attempts are counted, not only successes -
+        otherwise a burst of requests on a refused password would send that password once per
+        request. A refusal is remembered for ``SIGN_IN_COOLDOWN_SECONDS``.
         """
         with self.lock:
             if seen is not None and self.sessions != seen:
                 return
-            # The mounted file first, then the environment variable, the keyboard last: in a
-            # container there is nobody who could type.
-            password = configured_password()
-            if password is None:
-                if not sys.stdin or not sys.stdin.isatty():
-                    raise ValueError("NAS-Anmeldung ohne Passwort-Quelle: weder "
-                                     + SECRET_FILE + " noch " + PASSWORD_ENV + " gesetzt.")
-                password = getpass("Stock-Scanner-Passwort für " + self.origin
-                                   + " (Eingabe verborgen): ")
-            if not password:
-                raise ValueError("NAS-Anmeldung übersprungen.")
-            result = self.request_json("auth/login", {"password": password})
-            if not result.get("authenticated"):
-                raise ValueError("NAS-Anmeldung fehlgeschlagen.")
+            now = time.monotonic()
+            if self.refused_at is not None and now - self.refused_at < SIGN_IN_COOLDOWN_SECONDS:
+                raise ValueError("NAS-Anmeldung wird abgelehnt; der nächste Versuch folgt später.")
             self.sessions += 1
+            try:
+                # The mounted file first, then the environment variable, the keyboard last: in a
+                # container there is nobody who could type.
+                password = configured_password()
+                if password is None:
+                    if not sys.stdin or not sys.stdin.isatty():
+                        raise ValueError("NAS-Anmeldung ohne Passwort-Quelle: weder "
+                                         + SECRET_FILE + " noch " + PASSWORD_ENV + " gesetzt.")
+                    password = getpass("Stock-Scanner-Passwort für " + self.origin
+                                       + " (Eingabe verborgen): ")
+                if not password:
+                    raise ValueError("NAS-Anmeldung übersprungen.")
+                result = self.request_json("auth/login", {"password": password})
+            except (ValueError, HTTPError):
+                self.refused_at = time.monotonic()
+                raise
+            if not result.get("authenticated"):
+                self.refused_at = time.monotonic()
+                raise ValueError("NAS-Anmeldung fehlgeschlagen.")
+            self.refused_at = None
 
     def industry_group(self, chart):
         name = chart.get("ibd_industry_group")
