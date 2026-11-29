@@ -2048,7 +2048,8 @@ class Handler(BaseHTTPRequestHandler):
                 with ThreadPoolExecutor(max_workers=len(symbols)) as pool:
                     self.json(200, {"series": list(pool.map(get_prices, symbols))})
         except HTTPError as error:
-            message = ("Die NAS-Sitzung ist abgelaufen. Bitte die Aktienanalyse neu starten und erneut anmelden."
+            message = ("Die Anmeldung am NAS-Scanner wird abgelehnt. Bitte das NAS-Passwort "
+                       "der Aktienanalyse prüfen."
                        if error.code in (401, 403) else "Der NAS-Scanner konnte die Anfrage nicht beantworten.")
             error.close()
             self.json(502, {"error": message})
