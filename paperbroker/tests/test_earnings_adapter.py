@@ -15,14 +15,17 @@ import threading
 import unittest
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 from paperbroker.adapters.earnings.NasdaqEarningsAdapter import (
     _HEADERS,
+    BROWSER_IMPERSONATION,
     DayCalendarStore,
     EarningsCache,
     NasdaqEarningsAdapter,
     NullEarningsAdapter,
     OptionableSymbolsStore,
+    browser_transport,
     requests_transport,
     urllib_transport,
 )
@@ -482,8 +485,52 @@ class TestDefaultTransport(unittest.TestCase):
         self.assertEqual(empfangen["accept"], "application/json")
         self.assertEqual(empfangen["referer"], "https://www.nasdaq.com/")
 
-    def test_the_default_transport_is_the_requests_one(self):
-        self.assertIs(self._adapter()._transport, requests_transport)
+    def test_the_default_transport_is_the_browser_one(self):
+        # 2026-12-24: the source drops requests/curl/stdlib at the HTTP/2 layer
+        # and answers only a browser-shaped client, so the browser transport is
+        # the default - not the requests one.
+        self.assertIs(self._adapter()._transport, browser_transport)
+
+    def test_the_browser_transport_asks_for_a_browser_fingerprint(self):
+        gesehen = {}
+
+        class _Antwort:
+            status_code = 200
+            content = b'{"data": {}}'
+
+        class _Stub:
+            @staticmethod
+            def get(url, **kwargs):
+                gesehen["url"] = url
+                gesehen.update(kwargs)
+                return _Antwort()
+
+        with mock.patch(
+            "paperbroker.adapters.earnings.NasdaqEarningsAdapter._browser_requests", _Stub
+        ):
+            status, body = browser_transport(self._url, dict(_HEADERS), 4.0)
+
+        self.assertEqual((status, body), (200, b'{"data": {}}'))
+        self.assertEqual(gesehen["impersonate"], BROWSER_IMPERSONATION)
+        self.assertEqual(gesehen["timeout"], 4.0)
+        self.assertEqual(gesehen["headers"], dict(_HEADERS))
+        self.assertEqual(gesehen["url"], self._url)
+
+    def test_without_curl_cffi_the_browser_transport_falls_back_to_requests(self):
+        gerufen = {}
+
+        def _ersatz(url, headers, timeout):
+            gerufen["url"] = url
+            return 200, b"ersatz"
+
+        with mock.patch(
+            "paperbroker.adapters.earnings.NasdaqEarningsAdapter._browser_requests", None
+        ), mock.patch(
+            "paperbroker.adapters.earnings.NasdaqEarningsAdapter.requests_transport", _ersatz
+        ):
+            self.assertEqual(browser_transport(self._url, dict(_HEADERS), 4.0), (200, b"ersatz"))
+
+        self.assertEqual(gerufen["url"], self._url)
 
     def test_the_csv_path_keeps_urllib_and_still_follows_an_injected_transport(self):
         # The CBOE download is a different host and was never blocked: it keeps

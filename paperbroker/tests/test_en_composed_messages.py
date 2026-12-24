@@ -54,11 +54,18 @@ class TheComposedMessagesTest(unittest.TestCase):
         from paperbroker.screener import BULL_PUT_CREDIT, ScreenerCriteria, vertical_spreads
         from paperbroker.tests.test_en_composed_messages import credit_chain
 
+        # Pinned clock: the fixture carries the fixed expiration 2026-12-18. With
+        # the real clock this test rotted on 2026-12-19 - the pair was then
+        # refused for "maturity [-6] days outside [0, 400]" instead of the
+        # credit-too-wide rule it is about. A fixed now keeps the fixture valid.
+        from paperbroker.tests.test_screener import _NOW
+
         with texts.use_language("en"):
             _behalten, verworfen = vertical_spreads(
                 credit_chain(),
                 ScreenerCriteria(max_spread_pct=100.0, dte_min=0, dte_max=400),
                 strategy=BULL_PUT_CREDIT,
+                now_fn=_NOW,
             )
         meldungen = [r for _p, r in verworfen if "Credit" in r]
         self.assertTrue(meldungen, "die Fixture traegt ein Credit-Paar ausserhalb")

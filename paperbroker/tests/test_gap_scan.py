@@ -25,9 +25,11 @@ import time
 import unittest
 from dataclasses import FrozenInstanceError, dataclass
 from datetime import date, timedelta
+from unittest import mock
 
 from paperbroker.earnings_calendar import is_us_trading_day
 from paperbroker.gap_scan import (
+    BROWSER_IMPERSONATION,
     DEFAULT_LIMIT,
     GAP_LOOKBACK_DAYS,
     LOOKBACK_LIMIT,
@@ -37,6 +39,7 @@ from paperbroker.gap_scan import (
     GapBar,
     GapSourceError,
     NasdaqHistoryAdapter,
+    browser_transport,
     classify_gap,
     compute_gap,
     fetch_gaps,
@@ -305,6 +308,47 @@ class CandidateSelectionTest(unittest.TestCase):
 
 class NasdaqHistoryAdapterTest(unittest.TestCase):
     """The source access: what it names, what it refuses, what it remembers."""
+
+    def test_the_default_transport_is_the_browser_one(self):
+        # 2026-12-24: the source answers only a browser-shaped client and drops
+        # requests/curl at the HTTP/2 layer, so the browser transport is the
+        # default; a new IP did not help, a browser fingerprint does.
+        self.assertIs(NasdaqHistoryAdapter()._transport, browser_transport)
+
+    def test_the_browser_transport_asks_for_a_browser_fingerprint(self):
+        gesehen = {}
+
+        class _Antwort:
+            status_code = 200
+            content = b"{}"
+
+        class _Stub:
+            @staticmethod
+            def get(url, **kwargs):
+                gesehen["url"] = url
+                gesehen.update(kwargs)
+                return _Antwort()
+
+        with mock.patch("paperbroker.gap_scan._browser_requests", _Stub):
+            status, body = browser_transport("https://example.test/x", {"A": "b"}, 3.0)
+
+        self.assertEqual((status, body), (200, b"{}"))
+        self.assertEqual(gesehen["impersonate"], BROWSER_IMPERSONATION)
+        self.assertEqual(gesehen["timeout"], 3.0)
+        self.assertEqual(gesehen["headers"], {"A": "b"})
+
+    def test_without_curl_cffi_the_browser_transport_falls_back_to_requests(self):
+        gerufen = {}
+
+        def _ersatz(url, headers, timeout):
+            gerufen["url"] = url
+            return 503, b"ersatz"
+
+        with mock.patch("paperbroker.gap_scan._browser_requests", None), \
+                mock.patch("paperbroker.gap_scan.requests_transport", _ersatz):
+            self.assertEqual(browser_transport("https://example.test/y", {}, 3.0), (503, b"ersatz"))
+
+        self.assertEqual(gerufen["url"], "https://example.test/y")
 
     def test_a_rate_limited_source_is_named_not_swallowed(self):
         transport = StubTransport(status=429, answer=b"Too Many Requests")
