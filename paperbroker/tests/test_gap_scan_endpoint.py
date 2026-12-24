@@ -758,7 +758,7 @@ class GapScanEndpointTest(unittest.TestCase):
 
     def test_a_second_request_reuses_the_history(self):
         transport = _CountingTransport()
-        with mock.patch("paperbroker.gap_scan.requests_transport", transport):
+        with mock.patch("paperbroker.gap_scan.browser_transport", transport):
             # No gap_adapter on purpose: create_app builds the shared one.
             client = create_app(
                 quote_adapter=object(), earnings_adapter=_calendar(), now_fn=CLOCK

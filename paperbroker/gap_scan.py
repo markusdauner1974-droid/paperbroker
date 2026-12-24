@@ -20,8 +20,10 @@ first. 151 titles at 8 in parallel: 45 s, every answer HTTP 200.
 Yahoo's chart API is NOT used: it answered HTTP 429 after four calls. The
 stdlib client is not used for the default transport either - api.nasdaq.com
 refuses the Python stdlib stack (measured on 2026-11-11, see
-``adapters/earnings/NasdaqEarningsAdapter.py``), which is why the default
-transport is ``requests`` with ``urllib`` kept as the fallback.
+``adapters/earnings/NasdaqEarningsAdapter.py``). Since 2026-12-24 the host
+refuses ``requests`` and ``curl`` as well and only answers a browser-shaped
+client, so the default transport is ``browser_transport`` (``curl_cffi``),
+``requests`` is the fallback and ``urllib`` is kept for the CBOE download.
 
 What the source cannot do, and what this module therefore does not pretend
 --------------------------------------------------------------------------
@@ -77,6 +79,11 @@ from datetime import UTC, date, datetime, timedelta
 
 import requests
 
+try:  # the import itself is the decision: no curl_cffi -> requests stays
+    from curl_cffi import requests as _browser_requests
+except Exception:  # noqa: BLE001 - any import problem means "not available"
+    _browser_requests = None
+
 HISTORY_URL = (
     "https://api.nasdaq.com/api/quote/{symbol}/historical"
     "?assetclass=stocks&fromdate={fromdate}&limit={limit}"
@@ -94,6 +101,10 @@ _HEADERS = {
     "Referer": "https://www.nasdaq.com/",
 }
 DEFAULT_TIMEOUT_SECONDS = 6.0
+# Which browser ``curl_cffi`` imitates. Measured 2026-12-24: ``chrome``,
+# ``safari`` and ``firefox`` all answered 200, so the choice is not critical -
+# the host only decides "browser-shaped or not".
+BROWSER_IMPERSONATION = "chrome"
 # The source returns at most ``limit`` rows counted FROM ``fromdate`` onward -
 # and it returns the NEWEST of them. The limit, not the fromdate, closes the
 # asked window, so a count below the number of sessions the lookback holds drops
@@ -311,7 +322,7 @@ def urllib_transport(url, headers, timeout):
 
 
 def requests_transport(url, headers, timeout):
-    """``(status, body)`` via ``requests`` - the default for this host.
+    """``(status, body)`` via ``requests`` - the fallback when curl_cffi is gone.
 
     Same contract as ``urllib_transport``: an HTTP status is RETURNED, not
     raised, so exactly one place classifies it. Only a transport failure (DNS,
@@ -320,6 +331,28 @@ def requests_transport(url, headers, timeout):
     """
     response = requests.get(url, headers=headers, timeout=timeout)
     return response.status_code, response.content
+
+
+def browser_transport(url, headers, timeout):
+    """``(status, body)`` with a real browser's TLS and HTTP/2 fingerprint.
+
+    Measured 2026-12-24, one machine, one public address, same second: the
+    source aborted every ``requests``/``curl``/stdlib request for this host at
+    the HTTP/2 layer (``RST_STREAM``/``INTERNAL_ERROR``, zero bytes, TLS
+    handshake and certificate fine), while the same URL answered HTTP 200 to
+    this client. Nasdaq now decides on the client fingerprint, not on the
+    address - so the fingerprint is what the default transport has to carry.
+
+    ``curl_cffi`` is optional: without it the ``requests`` transport is used,
+    which is the pre-2026-12-24 behaviour and still correct against any host
+    that does not fingerprint.
+    """
+    if _browser_requests is None:
+        return requests_transport(url, headers, timeout)
+    antwort = _browser_requests.get(
+        url, headers=headers, timeout=timeout, impersonate=BROWSER_IMPERSONATION
+    )
+    return antwort.status_code, antwort.content
 
 
 def _normalise_symbol(symbol):
@@ -412,7 +445,7 @@ class NasdaqHistoryAdapter:
     timeout_seconds = DEFAULT_TIMEOUT_SECONDS
 
     def __init__(self, transport=None, cache=None, now_fn=None):
-        self._transport = transport or requests_transport
+        self._transport = transport or browser_transport
         self._cache = cache
         # Accepted for the same shape as the earnings adapter; not consulted in
         # this slice (see the module docstring).

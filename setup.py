@@ -16,6 +16,9 @@ setup(name='paperbroker',
         install_requires=[
             'arrow',
             'requests',
+            # api.nasdaq.com accepts only a browser-shaped client since
+            # 2026-12-24; curl_cffi carries the TLS/HTTP2 fingerprint.
+            'curl_cffi>=0.7,<1',
             # B-13: the server imports flask; requirements.txt already had it
             'flask>=3.1',
             # Die Aktienanalyse laeuft im selben Prozess (routes/quality.py):

@@ -59,6 +59,11 @@ from datetime import UTC, date, datetime
 
 import requests
 
+try:  # the import itself is the decision: no curl_cffi -> requests stays
+    from curl_cffi import requests as _browser_requests
+except Exception:  # noqa: BLE001 - any import problem means "not available"
+    _browser_requests = None
+
 from ...earnings_calendar import (
     CONFIRMATION_UNKNOWN,
     CONFIRMATIONS,
@@ -112,6 +117,16 @@ OPTIONABLE_SYMBOLS_URL = "https://www.cboe.com/us/options/symboldir/equity_index
 # Chrome string, HTTP 200 on both) is OBSOLETE: it was taken while the stdlib
 # stack was still answered, and its latency difference is no argument for
 # keeping a client that is now refused outright.
+#
+# 2026-12-24: ``requests`` is refused as well. Measured from the deployed line
+# (one public address, one second, byte-identical URL): requests, curl and the
+# stdlib are dropped at the HTTP/2 layer (RST_STREAM INTERNAL_ERROR, zero bytes)
+# after a clean TLS handshake, while ``curl_cffi`` imitating a browser answers
+# HTTP 200 - the calendar with 11 rows, the history with 10 bars up to the
+# reaction day, the analyst date with a date. The host therefore decides on the
+# CLIENT FINGERPRINT, not on the address: a new IP does not help, a browser
+# shape does. This is why the default transport is ``browser_transport``.
+BROWSER_IMPERSONATION = "chrome"
 _HEADERS = {
     "User-Agent": "Mozilla/5.0",
     "Accept": "application/json",
@@ -189,7 +204,7 @@ def urllib_transport(url, headers, timeout):
 
 
 def requests_transport(url, headers, timeout):
-    """(status, body) via ``requests`` - the stdlib stack is refused (see above).
+    """(status, body) via ``requests`` - the fallback when curl_cffi is gone.
 
     Same contract as ``urllib_transport``: an HTTP status is RETURNED, not
     raised, so exactly one place classifies it. Only a transport failure (DNS,
@@ -197,6 +212,24 @@ def requests_transport(url, headers, timeout):
     ``source_unreachable``.
     """
     antwort = requests.get(url, headers=headers, timeout=timeout)
+    return antwort.status_code, antwort.content
+
+
+def browser_transport(url, headers, timeout):
+    """(status, body) with a real browser's TLS and HTTP/2 fingerprint.
+
+    Measured 2026-12-24 from the deployed line, same second and same public
+    address: ``requests``, ``curl`` and the stdlib all got the HTTP/2 stream
+    aborted (``INTERNAL_ERROR``, zero bytes) although the TLS handshake and the
+    certificate were fine, while the same URL answered ``HTTP 200`` with the
+    real rows to a browser-shaped client. ``curl_cffi`` is optional: without it
+    the previous ``requests`` transport is used.
+    """
+    if _browser_requests is None:
+        return requests_transport(url, headers, timeout)
+    antwort = _browser_requests.get(
+        url, headers=headers, timeout=timeout, impersonate=BROWSER_IMPERSONATION
+    )
     return antwort.status_code, antwort.content
 
 
@@ -627,12 +660,12 @@ class NasdaqEarningsAdapter:
         optionable_ttl_seconds=DEFAULT_OPTIONABLE_TTL_SECONDS,
         text_transport=None,
     ):
-        # Nasdaq answers ``requests`` and refuses the stdlib stack (see
-        # ``_HEADERS``); the CBOE CSV download is a different host and works
-        # over urllib, so it keeps that transport. An INJECTED transport still
-        # serves both paths - that is the contract the tests and the callers
-        # rely on, and it is the only way to drive the adapter offline.
-        self._transport = transport or requests_transport
+        # Nasdaq only answers a browser-shaped client (2026-12-24, see
+        # ``_HEADERS``); the CBOE CSV download is a different host that answers
+        # ``urllib`` fine, so it keeps that transport. An INJECTED transport
+        # still serves both paths - that is the contract the tests and the
+        # callers rely on, and it is the only way to drive the adapter offline.
+        self._transport = transport or browser_transport
         self._text_transport = text_transport or transport or urllib_transport
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self._cache = cache if cache is not None else EarningsCache()

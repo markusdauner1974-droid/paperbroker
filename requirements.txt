@@ -1,5 +1,9 @@
 arrow>=0.10.0
 requests
+# api.nasdaq.com nimmt seit 2026-12-24 nur noch eine browsersignatur-faehige
+# Verbindung an (requests/curl werden auf HTTP/2-Ebene abgebrochen). curl_cffi
+# liefert den TLS-/HTTP2-Fingerabdruck eines echten Browsers.
+curl_cffi>=0.7,<1
 flask>=3.1
 # Die Aktienanalyse laeuft im selben Prozess (paperbroker/routes/quality.py):
 # ihre Abhaengigkeiten gehoeren deshalb hierher, nicht in ein eigenes Abbild.
